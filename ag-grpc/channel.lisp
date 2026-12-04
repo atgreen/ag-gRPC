@@ -60,7 +60,9 @@ If TLS is true, use TLS encryption.
 TLS-VERIFY defaults to T; set to NIL to disable certificate verification.
 TLS-CLIENT-CERTIFICATE - Path to client certificate for mTLS.
 TLS-CLIENT-KEY - Path to client private key for mTLS.
-KEEPALIVE - A keepalive-config instance for HTTP/2 PING keepalive."
+KEEPALIVE - A keepalive-config instance for HTTP/2 PING keepalive.
+METADATA - Default metadata (grpc-metadata object or alist) sent with every
+call; per-call metadata wins on duplicate keys. See EFFECTIVE-CALL-METADATA."
   (let ((channel (make-instance 'grpc-channel
                                 :host host
                                 :port port
@@ -157,16 +159,82 @@ connection alive through NAT/firewalls and detect dead connections."
 ;;;; ========================================================================
 
 (defun channel-set-default-metadata (channel metadata)
-  "Set default metadata to be sent with every call"
-  (setf (channel-metadata channel) metadata))
+  "Set default metadata to be sent with every call made on CHANNEL.
+METADATA is a grpc-metadata object, an alist of (\"key\" . value) pairs, or NIL.
+Per-call metadata wins over a default with the same key (keys compare
+case-insensitively); see EFFECTIVE-CALL-METADATA.
+Internal keyword entries the channel keeps in the same slot (such as the
+:RETRY-POLICY stored by CHANNEL-SET-RETRY-POLICY) are preserved and are never
+sent on the wire."
+  (let ((internal (loop for (key value) on (and (listp (channel-metadata channel))
+                                                (channel-metadata channel))
+                          by #'cddr
+                        while (keywordp key)
+                        nconc (list key value))))
+    (setf (channel-metadata channel)
+          (cond ((null internal) metadata)
+                ((typep metadata 'grpc-metadata)
+                 (append internal (metadata-entries metadata)))
+                (t (append internal metadata))))))
+
+(defun metadata-wire-entries (metadata)
+  "Return the (key . value) entries of METADATA that belong on the wire.
+METADATA may be NIL, a grpc-metadata object, or a list mixing (\"key\" . value)
+conses with internal keyword/value pairs (for example :RETRY-POLICY policy);
+keyword pairs are skipped. Returns the existing entry list without copying when
+METADATA is a grpc-metadata object, so callers must not destructively modify it."
+  (cond ((null metadata) nil)
+        ((typep metadata 'grpc-metadata) (metadata-entries metadata))
+        ((listp metadata)
+         (if (loop for item in metadata
+                   always (and (consp item) (stringp (car item))))
+             metadata
+             (loop for rest = metadata then (cdr rest)
+                   while rest
+                   for item = (car rest)
+                   if (keywordp item)
+                     do (setf rest (cdr rest))   ; skip the keyword's value too
+                   else if (and (consp item) (stringp (car item)))
+                     collect item)))
+        (t (error "Invalid gRPC metadata: ~S" metadata))))
+
+(defun effective-call-metadata (channel metadata &key fresh)
+  "Return the metadata to send for one call on CHANNEL with per-call METADATA.
+The result combines CHANNEL's default metadata with METADATA; an entry in
+METADATA replaces every default entry with the same key (case-insensitive),
+and internal keyword entries of the channel metadata are dropped.
+
+When the channel has no default metadata and FRESH is false, METADATA itself
+is returned (a list is converted to a grpc-metadata object), so a channel
+without defaults costs nothing extra. With FRESH true the result is always a
+new grpc-metadata object that the caller may modify without affecting
+METADATA or the channel."
+  (let ((defaults (metadata-wire-entries (channel-metadata channel))))
+    (if (and (null defaults) (not fresh) (not (consp metadata)))
+        metadata
+        (let* ((call-entries (metadata-wire-entries metadata))
+               (result (make-instance 'grpc-metadata)))
+          (setf (metadata-entries result)
+                (nconc
+                 (loop for entry in defaults
+                       unless (member (car entry) call-entries
+                                      :key #'car :test #'string-equal)
+                         collect (cons (string-downcase (car entry)) (cdr entry)))
+                 (loop for entry in call-entries
+                       collect (cons (string-downcase (car entry)) (cdr entry)))))
+          result))))
 
 (defun channel-set-default-timeout (channel seconds)
   "Set the default timeout for calls"
   (setf (channel-default-timeout channel) seconds))
 
 (defun channel-add-interceptor (channel interceptor)
-  "Add an interceptor to the channel's interceptor chain.
-Interceptors are called in order for outgoing calls."
+  "Add a client-interceptor to the end of CHANNEL's interceptor chain.
+Every call made on CHANNEL (unary and all streaming kinds) runs the chain:
+CLIENT-INTERCEPTOR-CALL-START in order before the request headers are sent,
+CLIENT-INTERCEPTOR-CALL-END in reverse order when the call completes, and
+CLIENT-INTERCEPTOR-SEND-MESSAGE / -RECV-MESSAGE for streaming messages.
+See CLIENT-INTERCEPTOR-CALL-START for what CALL-INFO contains."
   (setf (channel-interceptors channel)
         (append (channel-interceptors channel) (list interceptor)))
   channel)

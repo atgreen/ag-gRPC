@@ -14,6 +14,7 @@
    #:http2-tests
    #:grpc-tests
    #:server-tests
+   #:client-interceptor-tests
    #:security-tests))
 
 (in-package #:ag-grpc-tests)
@@ -47,6 +48,10 @@
 
 (def-suite server-tests
   :description "Server lifecycle and liveness tests"
+  :in ag-grpc-all-tests)
+
+(def-suite client-interceptor-tests
+  :description "Channel default metadata and client interceptors on every call path"
   :in ag-grpc-all-tests)
 
 (def-suite security-tests

@@ -22,4 +22,5 @@
                (:file "http2-tests")
                (:file "grpc-tests")
                (:file "server-tests")
+               (:file "client-interceptor-tests")
                (:file "security-tests")))

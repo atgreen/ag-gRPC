@@ -142,12 +142,28 @@ Returns a grpc-call object on success."
 
 (defun channel-set-retry-policy (channel policy)
   "Set a default retry policy for the channel.
-All calls made through this channel will use this policy unless overridden."
-  ;; Store in channel metadata for now
-  ;; This will be used by convenience wrappers
-  (setf (getf (channel-metadata channel) :retry-policy) policy)
+All calls made through this channel will use this policy unless overridden.
+The policy is kept as a leading :RETRY-POLICY keyword entry of the channel's
+metadata slot, ahead of any default metadata entries; keyword entries are never
+sent on the wire (see METADATA-WIRE-ENTRIES)."
+  (let* ((current (channel-metadata channel))
+         (entries (if (typep current 'grpc-metadata)
+                      (copy-list (metadata-entries current))
+                      current))
+         (internal (loop for (key value) on entries by #'cddr
+                         while (keywordp key)
+                         unless (eq key :retry-policy) nconc (list key value)))
+         (wire (loop for tail on entries by #'cddr
+                     while (keywordp (car tail))
+                     finally (return tail))))
+    (setf (channel-metadata channel)
+          (list* :retry-policy policy (append internal wire))))
   channel)
 
 (defun channel-get-retry-policy (channel)
   "Get the default retry policy for the channel, or NIL if none set."
-  (getf (channel-metadata channel) :retry-policy))
+  (let ((metadata (channel-metadata channel)))
+    (when (listp metadata)
+      (loop for (key value) on metadata by #'cddr
+            while (keywordp key)
+            when (eq key :retry-policy) return value))))

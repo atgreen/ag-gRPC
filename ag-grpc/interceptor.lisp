@@ -186,30 +186,65 @@ Returns the final (possibly modified) message."
 (defclass client-interceptor ()
   ()
   (:documentation "Base class for client-side interceptors.
-Subclass and implement the generic functions to intercept outgoing RPC calls."))
+Subclass and implement the generic functions to intercept outgoing RPC calls.
+Install with CHANNEL-ADD-INTERCEPTOR; every call on the channel (unary and
+all streaming kinds) then runs the chain."))
 
 (defgeneric client-interceptor-call-start (interceptor call-info)
-  (:documentation "Called before an RPC call is made.
-CALL-INFO is a plist with :method, :channel, :metadata, :timeout.
-Can modify metadata or signal an error to abort.
-Returns a context object passed to client-interceptor-call-end.")
+  (:documentation "Called before an RPC's request headers are sent, in chain order.
+CALL-INFO is a plist shared by every hook of this call:
+  :METHOD   method path, e.g. \"/pkg.Service/Method\"
+  :CHANNEL  the grpc-channel
+  :METADATA a fresh grpc-metadata object owned by this call: the channel's
+            default metadata merged with the per-call metadata (per-call wins)
+  :TIMEOUT  the per-call timeout argument (NIL means the channel default)
+  :TYPE     :UNARY, :SERVER-STREAMING, :CLIENT-STREAMING or :BIDI-STREAMING
+  :REQUEST  the request message (unary and server-streaming), else NIL
+  :CALL     the grpc-call object, once created (NIL during call-start;
+            server-streaming calls have none)
+  :STREAM   the client stream object for streaming calls, once created
+
+To add or replace request metadata, modify the :METADATA object in place,
+e.g. (metadata-set (getf call-info :metadata) \"traceparent\" value), or
+replace it with (setf (getf call-info :metadata) new-grpc-metadata). Whatever
+(getf call-info :metadata) holds after every call-start hook has run is what
+is sent. Later interceptors see earlier interceptors' changes.
+
+Signal an error to abort the call; call-end then runs for the interceptors
+that already started. Returns a context object passed to
+client-interceptor-call-end.")
   (:method ((interceptor client-interceptor) call-info)
     (declare (ignore call-info))
     nil))
 
 (defgeneric client-interceptor-call-end (interceptor call-info call-context response error)
-  (:documentation "Called after an RPC call completes (or errors).
+  (:documentation "Called exactly once when an RPC completes, in reverse chain order.
 CALL-INFO is the same plist passed to call-start.
 CALL-CONTEXT is what client-interceptor-call-start returned.
-RESPONSE is the response message (or NIL on error).
-ERROR is the condition if call failed, or NIL on success.
-Can modify or wrap the response. Return the (possibly modified) response.")
+RESPONSE is the response message for unary and client-streaming calls (NIL
+for server-streaming and bidi calls, and on failure).
+ERROR is NIL on success (status OK). Otherwise it is the condition that ended
+the call: a grpc-status-error for a non-OK status (code in
+GRPC-STATUS-ERROR-CODE), or whatever error was signalled (connection failure,
+deadline, an earlier interceptor). A stream released before it finished gets
+a CANCELLED grpc-status-error.
+Return the (possibly replaced) response; for unary calls it becomes
+(call-response call), for client-streaming the value of STREAM-CLOSE-AND-RECV.
+On failure the return value is ignored and the original error still
+propagates.
+
+Unary call-end runs before CALL-UNARY returns or unwinds. Streaming call-end
+runs when the stream finishes (final message read, STREAM-CLOSE-AND-RECV) or
+is released by FINALIZE-CLIENT-STREAM (the WITH-...-STREAM macros do this);
+a streaming call that is never finished or finalized never runs call-end.")
   (:method ((interceptor client-interceptor) call-info call-context response error)
     (declare (ignore call-info call-context error))
     response))
 
 (defgeneric client-interceptor-send-message (interceptor call-info message)
-  (:documentation "Called for each message sent in streaming RPCs.
+  (:documentation "Called for each message sent in streaming RPCs (each
+STREAM-SEND, and the single request of a server-streaming call); not for unary
+calls, whose request is in CALL-INFO's :REQUEST.
 MESSAGE is the message about to be serialized and sent.
 Return the (possibly modified) message, or signal error to abort.")
   (:method ((interceptor client-interceptor) call-info message)
@@ -217,7 +252,9 @@ Return the (possibly modified) message, or signal error to abort.")
     message))
 
 (defgeneric client-interceptor-recv-message (interceptor call-info message)
-  (:documentation "Called for each message received in streaming RPCs.
+  (:documentation "Called for each message received in streaming RPCs
+(including the single response of a client-streaming call); not for unary
+calls, whose response goes to call-end.
 MESSAGE is the deserialized message.
 Return the (possibly modified) message, or signal error to abort.")
   (:method ((interceptor client-interceptor) call-info message)
@@ -357,12 +394,13 @@ Useful for auth tokens, request IDs, tracing headers, etc."))
 
 (defun make-metadata-interceptor (metadata-fn)
   "Create a metadata interceptor.
-METADATA-FN is a function of no arguments that returns an alist of metadata
-to merge into each outgoing call."
+METADATA-FN is a function of no arguments that returns an alist (or
+grpc-metadata object) of metadata to merge into each outgoing call. Its
+entries replace any existing entries with the same key."
   (make-instance 'metadata-interceptor :metadata-fn metadata-fn))
 
 (defmethod client-interceptor-call-start ((interceptor metadata-interceptor) call-info)
-  (declare (ignore call-info))
-  ;; The actual metadata injection happens in the channel code
-  ;; This interceptor just provides the metadata function
+  (let ((metadata (getf call-info :metadata)))
+    (dolist (entry (metadata-wire-entries (funcall (metadata-interceptor-fn interceptor))))
+      (metadata-set metadata (car entry) (cdr entry))))
   nil)

@@ -915,6 +915,22 @@ Add middleware to outgoing calls for logging, authentication, metrics:
   (format t "Calls: ~A, Avg: ~,2Fms, Errors: ~A~%" calls avg-ms errors))
 ```
 
+Interceptors run on every call made through the channel: `call-unary` and the
+server-streaming, client-streaming and bidirectional calls (including the
+generated stubs, which call these functions).
+
+### Default Metadata
+
+```lisp
+;; Sent with every call on the channel
+(ag-grpc:make-channel "localhost" 50051 :metadata '(("x-tenant" . "blue")))
+(ag-grpc:channel-set-default-metadata channel
+  (ag-grpc:make-grpc-metadata '(("x-tenant" . "blue"))))
+```
+
+Per-call `:metadata` is merged over the defaults; on a duplicate key
+(case-insensitive) the per-call value wins.
+
 ### Custom Client Interceptor
 
 ```lisp
@@ -922,10 +938,37 @@ Add middleware to outgoing calls for logging, authentication, metrics:
   ((token :initarg :token :reader auth-token)))
 
 (defmethod ag-grpc:client-interceptor-call-start ((i auth-interceptor) call-info)
-  ;; Add auth token to metadata
-  (format t "Calling ~A with auth~%" (getf call-info :method))
-  nil)
+  ;; CALL-INFO's :metadata is a per-call grpc-metadata object; whatever it
+  ;; holds after all call-start hooks is what gets sent.
+  (ag-grpc:metadata-set (getf call-info :metadata)
+                        "authorization" (format nil "Bearer ~A" (auth-token i)))
+  (get-internal-real-time))              ; context handed to call-end
+
+(defmethod ag-grpc:client-interceptor-call-end ((i auth-interceptor) call-info
+                                                start response error)
+  (when error
+    (format t "~A failed after ~Ams: ~A~%" (getf call-info :method)
+            (- (get-internal-real-time) start) error))
+  response)                              ; may return a replacement response
 ```
+
+### Client Interceptor Hooks
+
+| Hook | When | Notes |
+|------|------|-------|
+| `client-interceptor-call-start` | Before request headers are sent, in chain order | Modify `(getf call-info :metadata)` in place, or `setf` it; signal to abort |
+| `client-interceptor-call-end` | Once when the call completes, in reverse order | Gets the response (unary, client-streaming) and the error: NIL on OK, a `grpc-status-error` for a non-OK status, or the signalled condition |
+| `client-interceptor-send-message` | Each streaming message sent | Returns the (possibly replaced) message |
+| `client-interceptor-recv-message` | Each streaming message received | Returns the (possibly replaced) message |
+
+CALL-INFO is a plist shared by all hooks of one call: `:method`, `:channel`,
+`:metadata`, `:timeout` (per-call argument), `:type` (`:unary`,
+`:server-streaming`, `:client-streaming`, `:bidi-streaming`), `:request`
+(unary and server-streaming), and `:call` / `:stream` once those objects
+exist. Streaming call-end runs when the stream finishes or is released with
+`finalize-client-stream` (the `with-...-stream` macros do this); a stream
+released early reports a CANCELLED `grpc-status-error`. A channel with no
+interceptors and no default metadata skips all of this.
 
 ## Server Reflection
 
