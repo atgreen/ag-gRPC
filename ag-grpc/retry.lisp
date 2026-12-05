@@ -143,11 +143,9 @@ Returns a grpc-call object on success."
 (defun channel-set-retry-policy (channel policy)
   "Set a default retry policy for the channel.
 All calls made through this channel will use this policy unless overridden."
-  ;; Store in channel metadata for now
-  ;; This will be used by convenience wrappers
-  (setf (getf (channel-metadata channel) :retry-policy) policy)
+  (setf (channel-retry-policy channel) policy)
   channel)
 
 (defun channel-get-retry-policy (channel)
   "Get the default retry policy for the channel, or NIL if none set."
-  (getf (channel-metadata channel) :retry-policy))
+  (channel-retry-policy channel))

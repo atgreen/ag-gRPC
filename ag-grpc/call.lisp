@@ -21,14 +21,23 @@ Maps DEADLINE exceptions only (timeout-related):
 Does NOT map cancellation exceptions:
 - cl-cancel:cancelled is handled by higher-level code
 
-Preserves original condition in :cause slot (grpc-status-error-cause) for debugging."
+Preserves original condition in :cause slot (grpc-status-error-cause) for debugging.
+
+When STREAM has client interceptors, a condition escaping BODY is recorded so
+that the call-end hooks run by FINALIZE-CLIENT-STREAM receive it."
   (let ((ctx-var (gensym "CTX"))
         (deadline-var (gensym "DEADLINE"))
         (remaining-var (gensym "REMAINING"))
-        (completed-var (gensym "COMPLETED")))
-    `(let ((,completed-var nil))
+        (completed-var (gensym "COMPLETED"))
+        (state-var (gensym "STATE")))
+    `(let ((,completed-var nil)
+           (,state-var (client-stream-interceptor-state ,stream)))
        (unwind-protect
             (multiple-value-prog1
+             (handler-bind ((serious-condition
+                              (lambda (c)
+                                (when ,state-var
+                                  (setf (client-call-state-error ,state-var) c)))))
              (let ((,ctx-var (stream-cancel-context ,stream)))
               (cl-cancel:with-cancel-context (,ctx-var ,ctx-var)
                 (let* ((,deadline-var (cl-cancel:deadline ,ctx-var))
@@ -60,8 +69,10 @@ Preserves original condition in :cause slot (grpc-status-error-cause) for debugg
                                 :message (format nil "Deadline exceeded: ~A" c)
                                 :cause c))))
                     (t
-                     ,@body)))))
-              (setf ,completed-var t))
+                     ,@body))))))
+              (setf ,completed-var t)
+              (when ,state-var
+                (setf (client-call-state-error ,state-var) nil)))
          (unless ,completed-var
            (ignore-errors (finalize-client-stream ,stream)))))))
 
@@ -95,18 +106,147 @@ Safe to call multiple times (idempotent).
 Idempotency contract:
 - Check cancel-fn is non-nil before calling
 - Clear cancel-fn to nil before calling
-- Retiring the transport more than once is harmless"
+- Retiring the transport more than once is harmless
+- Client interceptors' call-end hooks run at most once (the first call)"
   (unwind-protect
-       (let ((cancel-fn (stream-cancel-fn stream)))
-         (when cancel-fn
-           (setf (stream-cancel-fn stream) nil)
-           (funcall cancel-fn)))
-    (ignore-errors
-      (typecase stream
-        (grpc-server-stream (channel-retire-stream (stream-call-channel stream) (stream-call-stream-id stream)))
-        ((or grpc-client-stream grpc-bidi-stream)
-         (let ((call (stream-call stream)))
-           (channel-retire-stream (call-channel call) (call-stream-id call))))))))
+       (when (client-stream-interceptor-state stream)
+         (client-stream-end-interceptors stream))
+    (unwind-protect
+         (let ((cancel-fn (stream-cancel-fn stream)))
+           (when cancel-fn
+             (setf (stream-cancel-fn stream) nil)
+             (funcall cancel-fn)))
+      (ignore-errors
+        (typecase stream
+          (grpc-server-stream (channel-retire-stream (stream-call-channel stream) (stream-call-stream-id stream)))
+          ((or grpc-client-stream grpc-bidi-stream)
+           (let ((call (stream-call stream)))
+             (channel-retire-stream (call-channel call) (call-stream-id call)))))))))
+
+;;;; ========================================================================
+;;;; Client Interceptor Plumbing
+;;;;
+;;;; Every client call path (unary, server-streaming, client-streaming,
+;;;; bidirectional) checks (channel-interceptors channel) once. With no
+;;;; interceptors nothing below runs and no per-call state is allocated.
+;;;; Otherwise a CLIENT-CALL-STATE carries the CALL-INFO plist and the
+;;;; call-start contexts until call-end has run exactly once.
+;;;; ========================================================================
+
+(defstruct (client-call-state (:constructor %make-client-call-state
+                                  (interceptors call-info)))
+  "Per-call bookkeeping for a call made through a channel with interceptors."
+  (interceptors nil :type list)          ; interceptors whose call-start ran, in order
+  (call-info nil :type list)             ; the CALL-INFO plist shared by all hooks
+  (contexts nil :type list)              ; call-start return values, same order
+  (error nil)                            ; condition that is ending the call, if any
+  (ended nil))                           ; T once call-end has run
+
+(defun abandoned-call-condition ()
+  "Condition handed to call-end when a call ends without a status or an error,
+for example a stream released before it finished."
+  (make-condition 'grpc-status-error
+                  :code +grpc-status-cancelled+
+                  :message "Call abandoned before completion"))
+
+(defun client-call-start (interceptors kind channel method metadata timeout request)
+  "Build CALL-INFO and run CLIENT-INTERCEPTOR-CALL-START for each of INTERCEPTORS.
+Returns a client-call-state. The metadata to send is (getf CALL-INFO :metadata)
+after all call-start hooks have run. If a call-start hook signals, call-end
+runs (in reverse) for the interceptors already started, with that condition,
+before the condition propagates."
+  (let* ((call-info (list :method method
+                          :channel channel
+                          :metadata (effective-call-metadata channel metadata :fresh t)
+                          :timeout timeout
+                          :type kind
+                          :request request
+                          :call nil
+                          :stream nil))
+         (state (%make-client-call-state nil call-info))
+         (started nil)
+         (contexts nil)
+         (err nil)
+         (done nil))
+    (unwind-protect
+         (handler-bind ((serious-condition (lambda (c) (setf err c))))
+           (dolist (interceptor interceptors)
+             (push (client-interceptor-call-start interceptor call-info) contexts)
+             (push interceptor started))
+           (setf done t))
+      (setf (client-call-state-interceptors state) (reverse started)
+            (client-call-state-contexts state) (reverse contexts))
+      (unless done
+        (client-call-end state nil (or err (abandoned-call-condition)))))
+    state))
+
+(defun client-call-end (state response error)
+  "Run CLIENT-INTERCEPTOR-CALL-END in reverse order, once per call.
+Returns the (possibly replaced) response; returns RESPONSE unchanged if
+call-end already ran."
+  (if (client-call-state-ended state)
+      response
+      (progn
+        (setf (client-call-state-ended state) t)
+        (run-client-interceptors-call-end (client-call-state-interceptors state)
+                                          (client-call-state-call-info state)
+                                          (client-call-state-contexts state)
+                                          response error))))
+
+(defun client-call-state-metadata (state)
+  "The metadata to send, as left in CALL-INFO by the call-start hooks."
+  (getf (client-call-state-call-info state) :metadata))
+
+(defmacro with-client-call-end ((state) &body body)
+  "Run BODY. If it exits non-locally, run call-end for STATE with the
+condition that caused the exit (or a CANCELLED condition if there was none)."
+  (let ((state-var (gensym "STATE")) (err (gensym "ERR")) (done (gensym "DONE")))
+    `(let ((,state-var ,state) (,err nil) (,done nil))
+       (unwind-protect
+            (handler-bind ((serious-condition (lambda (c) (setf ,err c))))
+              (multiple-value-prog1 (progn ,@body) (setf ,done t)))
+         (unless ,done
+           (client-call-end ,state-var nil (or ,err (abandoned-call-condition))))))))
+
+(defun client-stream-send-hook (stream message)
+  "Run the send-message hooks of STREAM's interceptors on MESSAGE."
+  (let ((state (client-stream-interceptor-state stream)))
+    (if state
+        (run-client-interceptors-send-message (client-call-state-interceptors state)
+                                              (client-call-state-call-info state)
+                                              message)
+        message)))
+
+(defun client-stream-recv-hook (stream message)
+  "Run the recv-message hooks of STREAM's interceptors on MESSAGE."
+  (let ((state (client-stream-interceptor-state stream)))
+    (if (and state message)
+        (run-client-interceptors-recv-message (client-call-state-interceptors state)
+                                              (client-call-state-call-info state)
+                                              message)
+        message)))
+
+(defgeneric client-stream-outcome (stream)
+  (:documentation "Return (values status-code status-message response) for a
+finished client-side STREAM; STATUS-CODE is NIL if the stream has not finished."))
+
+(defun client-stream-end-interceptors (stream)
+  "Run call-end for STREAM's interceptors if it has not run yet.
+The error passed is the condition that ended the stream, else a
+grpc-status-error built from a non-OK final status, else NIL on OK, else (the
+stream never finished) a CANCELLED condition. Returns the final response."
+  (let ((state (client-stream-interceptor-state stream)))
+    (multiple-value-bind (code message response) (client-stream-outcome stream)
+      (if (or (null state) (client-call-state-ended state))
+          response
+          (client-call-end
+           state response
+           (cond ((client-call-state-error state))
+                 ((null code) (abandoned-call-condition))
+                 ((grpc-status-ok-p code) nil)
+                 (t (make-condition 'grpc-status-error
+                                    :code code
+                                    :message (or message "")))))))))
 
 ;;;; ========================================================================
 ;;;; gRPC Call Object
@@ -143,12 +283,35 @@ Idempotency contract:
 CHANNEL - The gRPC channel to use
 METHOD - The method path (e.g., \"/helloworld.Greeter/SayHello\")
 REQUEST - The request message (a proto-message or byte vector)
-METADATA - Optional call metadata
+METADATA - Optional call metadata (grpc-metadata object or alist), merged
+           over the channel's default metadata (per-call wins)
 TIMEOUT - Optional timeout in seconds (overrides channel default)
 RESPONSE-TYPE - Optional response type symbol for deserialization
 
+Runs the channel's client interceptors: call-start before the request headers
+are sent, call-end when the call completes or fails. The response left by
+call-end is stored in (call-response call).
+
 Returns a grpc-call object. Check (call-status call) for success.
 The response is available via (call-response call)."
+  (let ((interceptors (channel-interceptors channel)))
+    (if (null interceptors)
+        (%call-unary channel method request
+                     (effective-call-metadata channel metadata)
+                     timeout response-type nil)
+        (let ((state (client-call-start interceptors :unary channel method
+                                        metadata timeout request)))
+          (with-client-call-end (state)
+            (let ((call (%call-unary channel method request
+                                     (client-call-state-metadata state)
+                                     timeout response-type state)))
+              (setf (call-response call)
+                    (client-call-end state (call-response call) nil))
+              call))))))
+
+(defun %call-unary (channel method request metadata timeout response-type state)
+  "Unary call with METADATA already merged and interceptors' call-start done.
+STATE is the client-call-state, or NIL when the channel has no interceptors."
   (ensure-connected channel)
   (let* ((stream (channel-new-stream channel))
          (stream-id (ag-http2:stream-id stream))
@@ -159,6 +322,8 @@ The response is available via (call-response call)."
                               :request-metadata metadata))
          ;; Use provided timeout, fall back to channel default
          (effective-timeout (or timeout (channel-default-timeout channel))))
+    (when state
+      (setf (getf (client-call-state-call-info state) :call) call))
     ;; Create cl-cancel context for this call
     (multiple-value-bind (ctx cancel-fn)
         (if effective-timeout
@@ -365,19 +530,46 @@ Validates headers, receives body and trailers, extracts status."
    (status-message :initform nil :accessor stream-call-status-message)
    (headers-received-p :initform nil :accessor stream-headers-received-p)
    (finished-p :initform nil :accessor stream-finished-p)
-   (response-type :initarg :response-type :initform nil :accessor stream-call-response-type))
+   (response-type :initarg :response-type :initform nil :accessor stream-call-response-type)
+   (interceptor-state :initarg :interceptor-state :initform nil
+                      :accessor client-stream-interceptor-state
+                      :documentation "client-call-state, or NIL without interceptors"))
   (:documentation "Represents a server streaming gRPC call"))
+
+(defmethod client-stream-outcome ((stream grpc-server-stream))
+  (if (stream-finished-p stream)
+      (values (stream-call-status stream) (stream-call-status-message stream) nil)
+      (values nil nil nil)))
 
 (defun call-server-stream (channel method request &key metadata timeout response-type)
   "Initiate a server streaming RPC call.
 CHANNEL - The gRPC channel to use
 METHOD - The method path (e.g., \"/package.Service/ServerStream\")
 REQUEST - The request message (a proto-message or byte vector)
-METADATA - Optional call metadata
+METADATA - Optional call metadata (grpc-metadata object or alist), merged
+           over the channel's default metadata (per-call wins)
 TIMEOUT - Optional timeout in seconds
 RESPONSE-TYPE - Optional response type symbol for deserialization
 
+Runs the channel's client interceptors: call-start before the request headers
+are sent, send-message on REQUEST, recv-message on each received message, and
+call-end once when the stream finishes or is released (FINALIZE-CLIENT-STREAM).
+
 Returns a grpc-server-stream object. Use stream-receive-message to get responses."
+  (let ((interceptors (channel-interceptors channel)))
+    (if (null interceptors)
+        (%call-server-stream channel method request
+                             (effective-call-metadata channel metadata)
+                             timeout response-type nil)
+        (let ((state (client-call-start interceptors :server-streaming channel method
+                                        metadata timeout request)))
+          (with-client-call-end (state)
+            (%call-server-stream channel method request
+                                 (client-call-state-metadata state)
+                                 timeout response-type state))))))
+
+(defun %call-server-stream (channel method request metadata timeout response-type state)
+  "Server-streaming call with METADATA merged and call-start done (see CALL-SERVER-STREAM)."
   (ensure-connected channel)
   (let* ((h2-stream (channel-new-stream channel))
          (stream-id (ag-http2:stream-id h2-stream))
@@ -394,7 +586,10 @@ Returns a grpc-server-stream object. Use stream-receive-message to get responses
                                             :method method
                                             :response-type response-type
                                             :cancel-context ctx
-                                            :cancel-fn cancel-fn)))
+                                            :cancel-fn cancel-fn
+                                            :interceptor-state state)))
+          (when state
+            (setf (getf (client-call-state-call-info state) :stream) server-stream))
           ;; Register cleanup callback on HTTP/2 stream
           (setf (ag-http2:stream-cleanup-callback h2-stream)
                 (lambda (stream)
@@ -409,7 +604,8 @@ Returns a grpc-server-stream object. Use stream-receive-message to get responses
                                 :metadata metadata
                                 :timeout effective-timeout)
           ;; Send request message with END_STREAM (single request for server streaming)
-          (let ((request-bytes (if (typep request 'vector)
+          (let* ((request (client-stream-send-hook server-stream request))
+                 (request-bytes (if (typep request 'vector)
                                    request
                                    (ag-proto:serialize-to-bytes request))))
             (channel-send-message channel stream-id request-bytes :end-stream t))
@@ -464,9 +660,11 @@ After NIL is returned, use stream-call-status to check the final status."
     ;; Try to receive a message
     (let ((response-data (channel-receive-message channel stream-id encoding)))
       (cond (response-data
-             (if response-type
-                 (ag-proto:deserialize-from-bytes response-type response-data)
-                 response-data))
+             (client-stream-recv-hook
+              server-stream
+              (if response-type
+                  (ag-proto:deserialize-from-bytes response-type response-data)
+                  response-data)))
             (t
              (stream-finish server-stream)
              (finalize-client-stream server-stream)
@@ -593,19 +791,48 @@ Example: (make-method-path \"helloworld.Greeter\" \"SayHello\")
                   :initform nil
                   :documentation "Response type for deserialization")
    (closed-p :initform nil :accessor client-stream-closed-p
-             :documentation "True when client has finished sending"))
+             :documentation "True when client has finished sending")
+   (interceptor-state :initarg :interceptor-state :initform nil
+                      :accessor client-stream-interceptor-state
+                      :documentation "client-call-state, or NIL without interceptors"))
   (:documentation "Represents a client streaming request"))
+
+(defmethod client-stream-outcome ((stream grpc-client-stream))
+  (let ((call (stream-call stream)))
+    (values (and (client-stream-closed-p stream) (call-status call))
+            (call-status-message call)
+            (call-response call))))
 
 (defun call-client-streaming (channel method &key metadata timeout response-type)
   "Initiate a client streaming RPC call.
 CHANNEL - The gRPC channel to use
 METHOD - The method path (e.g., \"/package.Service/RecordRoute\")
-METADATA - Optional call metadata
+METADATA - Optional call metadata (grpc-metadata object or alist), merged
+           over the channel's default metadata (per-call wins)
 TIMEOUT - Optional timeout in seconds (overrides channel default)
 RESPONSE-TYPE - Response type symbol for deserialization
 
+Runs the channel's client interceptors: call-start before the request headers
+are sent, send-message for each STREAM-SEND, recv-message on the response, and
+call-end once from STREAM-CLOSE-AND-RECV (which returns call-end's response)
+or when the stream is released (FINALIZE-CLIENT-STREAM).
+
 Returns a grpc-client-stream object. Use stream-send to send messages,
 then stream-close-and-recv to finish and get the response."
+  (let ((interceptors (channel-interceptors channel)))
+    (if (null interceptors)
+        (%call-client-streaming channel method
+                                (effective-call-metadata channel metadata)
+                                timeout response-type nil)
+        (let ((state (client-call-start interceptors :client-streaming channel method
+                                        metadata timeout nil)))
+          (with-client-call-end (state)
+            (%call-client-streaming channel method
+                                    (client-call-state-metadata state)
+                                    timeout response-type state))))))
+
+(defun %call-client-streaming (channel method metadata timeout response-type state)
+  "Client-streaming call with METADATA merged and call-start done (see CALL-CLIENT-STREAMING)."
   (ensure-connected channel)
   (let* ((h2-stream (channel-new-stream channel))
          (stream-id (ag-http2:stream-id h2-stream))
@@ -627,7 +854,11 @@ then stream-close-and-recv to finish and get the response."
                                             :stream-id stream-id
                                             :response-type response-type
                                             :cancel-context ctx
-                                            :cancel-fn cancel-fn)))
+                                            :cancel-fn cancel-fn
+                                            :interceptor-state state)))
+          (when state
+            (setf (getf (client-call-state-call-info state) :call) call
+                  (getf (client-call-state-call-info state) :stream) client-stream))
           ;; Register cleanup callback on HTTP/2 stream
           (setf (ag-http2:stream-cleanup-callback h2-stream)
                 (lambda (stream)
@@ -661,7 +892,8 @@ No timeout needed - send operations are non-blocking."
   "Send a message on a client stream."
   (when (client-stream-closed-p client-stream)
     (error "Cannot send on closed client stream"))
-  (let ((message-bytes (if (typep message 'vector)
+  (let* ((message (client-stream-send-hook client-stream message))
+         (message-bytes (if (typep message 'vector)
                            message
                            (ag-proto:serialize-to-bytes message))))
     (channel-send-message (client-stream-channel client-stream)
@@ -673,10 +905,24 @@ No timeout needed - send operations are non-blocking."
 (defun stream-close-and-recv (client-stream)
   "Close the client stream and receive the server's response with timeout enforcement.
 Signals END_STREAM to the server, then waits for the response.
-Returns (values response status) where response is the deserialized message."
+Returns (values response status) where response is the deserialized message.
+With client interceptors, the response is the one returned by their
+recv-message and call-end hooks."
   (unwind-protect
-       (with-stream-timeout (client-stream)
-         (stream-close-and-recv-internal client-stream))
+       (multiple-value-bind (response status)
+           ;; The recv hook runs inside WITH-STREAM-TIMEOUT so that a
+           ;; condition it signals is the error call-end receives.
+           (with-stream-timeout (client-stream)
+             (multiple-value-bind (response status)
+                 (stream-close-and-recv-internal client-stream)
+               (values (client-stream-recv-hook client-stream response) status)))
+         (if (client-stream-interceptor-state client-stream)
+             (let ((call (stream-call client-stream)))
+               (setf (call-response call) response)
+               (setf (call-response call)
+                     (client-stream-end-interceptors client-stream))
+               (values (call-response call) status))
+             (values response status)))
     ;; Clean up context when done (idempotent)
     (finalize-client-stream client-stream)))
 
@@ -806,19 +1052,47 @@ Example:
    (recv-finished-p :initform nil :accessor bidi-stream-recv-finished-p
                     :documentation "True when server stream is complete")
    (status :initform nil :accessor stream-status
-           :documentation "Final gRPC status (set when stream ends)"))
+           :documentation "Final gRPC status (set when stream ends)")
+   (interceptor-state :initarg :interceptor-state :initform nil
+                      :accessor client-stream-interceptor-state
+                      :documentation "client-call-state, or NIL without interceptors"))
   (:documentation "Represents a bidirectional streaming RPC"))
+
+(defmethod client-stream-outcome ((stream grpc-bidi-stream))
+  (if (bidi-stream-recv-finished-p stream)
+      (values (stream-status stream) (call-status-message (stream-call stream)) nil)
+      (values nil nil nil)))
 
 (defun call-bidirectional-streaming (channel method &key metadata timeout response-type)
   "Initiate a bidirectional streaming RPC call.
 CHANNEL - The gRPC channel to use
 METHOD - The method path (e.g., \"/package.Service/Chat\")
-METADATA - Optional call metadata
+METADATA - Optional call metadata (grpc-metadata object or alist), merged
+           over the channel's default metadata (per-call wins)
 TIMEOUT - Optional timeout in seconds (overrides channel default)
 RESPONSE-TYPE - Response type symbol for deserialization
 
+Runs the channel's client interceptors: call-start before the request headers
+are sent, send-message for each STREAM-SEND, recv-message for each message
+read, and call-end once when the receive side finishes or the stream is
+released (FINALIZE-CLIENT-STREAM).
+
 Returns a grpc-bidi-stream object. Use stream-send to send messages,
 stream-read-message to receive messages, and stream-close-send when done sending."
+  (let ((interceptors (channel-interceptors channel)))
+    (if (null interceptors)
+        (%call-bidirectional-streaming channel method
+                                       (effective-call-metadata channel metadata)
+                                       timeout response-type nil)
+        (let ((state (client-call-start interceptors :bidi-streaming channel method
+                                        metadata timeout nil)))
+          (with-client-call-end (state)
+            (%call-bidirectional-streaming channel method
+                                           (client-call-state-metadata state)
+                                           timeout response-type state))))))
+
+(defun %call-bidirectional-streaming (channel method metadata timeout response-type state)
+  "Bidi call with METADATA merged and call-start done (see CALL-BIDIRECTIONAL-STREAMING)."
   (ensure-connected channel)
   (let* ((h2-stream (channel-new-stream channel))
          (stream-id (ag-http2:stream-id h2-stream))
@@ -840,7 +1114,11 @@ stream-read-message to receive messages, and stream-close-send when done sending
                                           :stream-id stream-id
                                           :response-type response-type
                                           :cancel-context ctx
-                                          :cancel-fn cancel-fn)))
+                                          :cancel-fn cancel-fn
+                                          :interceptor-state state)))
+          (when state
+            (setf (getf (client-call-state-call-info state) :call) call
+                  (getf (client-call-state-call-info state) :stream) bidi-stream))
           ;; Register cleanup callback on HTTP/2 stream
           (setf (ag-http2:stream-cleanup-callback h2-stream)
                 (lambda (stream)
@@ -864,7 +1142,8 @@ MESSAGE can be a proto-message or a byte vector.
 Returns the bidi-stream for chaining."
   (when (bidi-stream-send-closed-p bidi-stream)
     (error "Cannot send on closed stream"))
-  (let ((message-bytes (if (typep message 'vector)
+  (let* ((message (client-stream-send-hook bidi-stream message))
+         (message-bytes (if (typep message 'vector)
                            message
                            (ag-proto:serialize-to-bytes message))))
     (channel-send-message (bidi-stream-channel bidi-stream)
@@ -899,9 +1178,16 @@ Returns the bidi-stream."
 (defmethod stream-read-message ((bidi-stream grpc-bidi-stream))
   "Read the next message from a bidirectional stream with timeout enforcement.
 Returns the deserialized message, or NIL if the stream is finished.
-When the stream ends, also sets stream-status."
+When the stream ends, also sets stream-status.
+With client interceptors, each message passes through their recv-message hooks
+and call-end runs once when the receive side finishes."
   (with-stream-timeout (bidi-stream)
-    (stream-read-message-internal bidi-stream)))
+    (let ((message (stream-read-message-internal bidi-stream)))
+      (cond ((null (client-stream-interceptor-state bidi-stream)) message)
+            (message (client-stream-recv-hook bidi-stream message))
+            (t (when (bidi-stream-recv-finished-p bidi-stream)
+                 (client-stream-end-interceptors bidi-stream))
+               nil)))))
 
 (defun stream-read-message-internal (bidi-stream)
   "Internal implementation - context already bound."

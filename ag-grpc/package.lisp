@@ -207,6 +207,8 @@
    #:client-interceptor-recv-message
    #:channel-add-interceptor
    #:channel-interceptors
+   #:effective-call-metadata
+   #:channel-set-default-metadata
    ;; Built-in client interceptors
    #:client-logging-interceptor
    #:make-client-logging-interceptor
