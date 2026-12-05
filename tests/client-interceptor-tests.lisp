@@ -19,6 +19,7 @@
         :documentation "A cons whose car accumulates (name event . data) entries")
    (add-metadata :initarg :add-metadata :initform nil :reader recording-add-metadata)
    (fail-start :initarg :fail-start :initform nil :reader recording-fail-start)
+   (fail-recv :initarg :fail-recv :initform nil :reader recording-fail-recv)
    (replace-response :initarg :replace-response :initform nil
                      :reader recording-replace-response))
   (:documentation "Client interceptor that records every hook it sees."))
@@ -51,6 +52,8 @@
 (defmethod ag-grpc:client-interceptor-recv-message ((i recording-interceptor) call-info message)
   (declare (ignore call-info))
   (record i :recv message)
+  (when (recording-fail-recv i)
+    (error "interceptor ~A rejected a message" (recording-name i)))
   message)
 
 (defun events (log &optional name)
@@ -169,11 +172,14 @@ an alist of (method . request metadata) pushed by every handler. Methods:
       (ag-grpc:call-unary ch "/t.S/Echo" (health-request "x-from-make-channel")
                           :response-type 'ag-grpc::health-check-response)
       (is (equal "one" (seen-value seen "/t.S/Echo" "x-from-make-channel")))
-      ;; A retry policy lives in the same slot as a keyword entry; it must
-      ;; survive setting default metadata and never go on the wire.
+      ;; A retry policy and default metadata must not disturb each other, and
+      ;; the policy must never go on the wire.
       (ag-grpc:channel-set-retry-policy ch (ag-grpc:make-retry-policy))
-      (ag-grpc:channel-set-default-metadata
-       ch (ag-grpc:make-grpc-metadata '(("x-tenant" . "blue"))))
+      (let ((defaults (ag-grpc:make-grpc-metadata '(("x-tenant" . "blue")))))
+        (ag-grpc:channel-set-default-metadata ch defaults)
+        (ag-grpc:channel-set-retry-policy ch (ag-grpc:make-retry-policy))
+        (is (eq defaults (ag-grpc::channel-metadata ch))
+            "setting a retry policy leaves the default metadata object alone"))
       (is (typep (ag-grpc:channel-get-retry-policy ch) 'ag-grpc:retry-policy))
       (let ((call (ag-grpc:call-unary ch "/t.S/Echo" (health-request "x-tenant")
                                       :response-type 'ag-grpc::health-check-response)))
@@ -463,6 +469,27 @@ an alist of (method . request metadata) pushed by every handler. Methods:
           (is (= 1 (length end)))
           (is (= 2 (ag-grpc::health-response-status (fourth (first end)))))
           (is (null (fifth (first end)))))))))
+
+(test interceptor-call-end-on-client-streaming-recv-error
+  "A recv-message hook that signals on the client-streaming response ends the
+call with that condition; call-end must not report success."
+  (with-interceptor-test-server (port seen)
+    (with-test-channel (ch port)
+      (let ((log (list nil)))
+        (ag-grpc:channel-add-interceptor
+         ch (make-instance 'recording-interceptor :name :i :log log :fail-recv t))
+        (let ((condition (handler-case
+                             (progn (ag-grpc:with-client-stream
+                                        (s ch "/t.S/Sum"
+                                         :response-type 'ag-grpc::health-check-response)
+                                      (ag-grpc:stream-send s (health-request "a")))
+                                    nil)
+                           (error (e) e))))
+          (is (search "rejected" (princ-to-string condition)) "the call still signals")
+          (let ((end (events-of-kind log :end)))
+            (is (= 1 (length end)))
+            (is (eq condition (fifth (first end)))
+                "call-end gets the condition the caller sees")))))))
 
 (test interceptor-hooks-run-for-bidi-streaming
   (with-interceptor-test-server (port seen)

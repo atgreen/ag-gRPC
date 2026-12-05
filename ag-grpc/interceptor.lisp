@@ -401,6 +401,6 @@ entries replace any existing entries with the same key."
 
 (defmethod client-interceptor-call-start ((interceptor metadata-interceptor) call-info)
   (let ((metadata (getf call-info :metadata)))
-    (dolist (entry (metadata-wire-entries (funcall (metadata-interceptor-fn interceptor))))
+    (dolist (entry (metadata-alist (funcall (metadata-interceptor-fn interceptor))))
       (metadata-set metadata (car entry) (cdr entry))))
   nil)

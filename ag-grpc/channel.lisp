@@ -39,6 +39,8 @@
    (metadata :initarg :metadata :accessor channel-metadata
              :initform nil
              :documentation "Default metadata for all calls")
+   (retry-policy :initform nil :accessor channel-retry-policy
+                 :documentation "Default retry-policy, or NIL (see CHANNEL-SET-RETRY-POLICY)")
    (interceptors :initarg :interceptors :accessor channel-interceptors
                  :initform nil
                  :documentation "List of client interceptors")
@@ -162,57 +164,31 @@ connection alive through NAT/firewalls and detect dead connections."
   "Set default metadata to be sent with every call made on CHANNEL.
 METADATA is a grpc-metadata object, an alist of (\"key\" . value) pairs, or NIL.
 Per-call metadata wins over a default with the same key (keys compare
-case-insensitively); see EFFECTIVE-CALL-METADATA.
-Internal keyword entries the channel keeps in the same slot (such as the
-:RETRY-POLICY stored by CHANNEL-SET-RETRY-POLICY) are preserved and are never
-sent on the wire."
-  (let ((internal (loop for (key value) on (and (listp (channel-metadata channel))
-                                                (channel-metadata channel))
-                          by #'cddr
-                        while (keywordp key)
-                        nconc (list key value))))
-    (setf (channel-metadata channel)
-          (cond ((null internal) metadata)
-                ((typep metadata 'grpc-metadata)
-                 (append internal (metadata-entries metadata)))
-                (t (append internal metadata))))))
+case-insensitively); see EFFECTIVE-CALL-METADATA."
+  (setf (channel-metadata channel) metadata))
 
-(defun metadata-wire-entries (metadata)
-  "Return the (key . value) entries of METADATA that belong on the wire.
-METADATA may be NIL, a grpc-metadata object, or a list mixing (\"key\" . value)
-conses with internal keyword/value pairs (for example :RETRY-POLICY policy);
-keyword pairs are skipped. Returns the existing entry list without copying when
-METADATA is a grpc-metadata object, so callers must not destructively modify it."
-  (cond ((null metadata) nil)
-        ((typep metadata 'grpc-metadata) (metadata-entries metadata))
-        ((listp metadata)
-         (if (loop for item in metadata
-                   always (and (consp item) (stringp (car item))))
-             metadata
-             (loop for rest = metadata then (cdr rest)
-                   while rest
-                   for item = (car rest)
-                   if (keywordp item)
-                     do (setf rest (cdr rest))   ; skip the keyword's value too
-                   else if (and (consp item) (stringp (car item)))
-                     collect item)))
+(defun metadata-alist (metadata)
+  "Return the (key . value) entries of METADATA, which may be NIL, a
+grpc-metadata object, or an alist. Returns the existing list without copying,
+so callers must not destructively modify it."
+  (cond ((typep metadata 'grpc-metadata) (metadata-entries metadata))
+        ((listp metadata) metadata)
         (t (error "Invalid gRPC metadata: ~S" metadata))))
 
 (defun effective-call-metadata (channel metadata &key fresh)
   "Return the metadata to send for one call on CHANNEL with per-call METADATA.
 The result combines CHANNEL's default metadata with METADATA; an entry in
-METADATA replaces every default entry with the same key (case-insensitive),
-and internal keyword entries of the channel metadata are dropped.
+METADATA replaces every default entry with the same key (case-insensitive).
 
 When the channel has no default metadata and FRESH is false, METADATA itself
 is returned (a list is converted to a grpc-metadata object), so a channel
 without defaults costs nothing extra. With FRESH true the result is always a
 new grpc-metadata object that the caller may modify without affecting
 METADATA or the channel."
-  (let ((defaults (metadata-wire-entries (channel-metadata channel))))
+  (let ((defaults (metadata-alist (channel-metadata channel))))
     (if (and (null defaults) (not fresh) (not (consp metadata)))
         metadata
-        (let* ((call-entries (metadata-wire-entries metadata))
+        (let* ((call-entries (metadata-alist metadata))
                (result (make-instance 'grpc-metadata)))
           (setf (metadata-entries result)
                 (nconc

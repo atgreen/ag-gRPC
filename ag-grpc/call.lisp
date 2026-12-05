@@ -910,12 +910,15 @@ With client interceptors, the response is the one returned by their
 recv-message and call-end hooks."
   (unwind-protect
        (multiple-value-bind (response status)
+           ;; The recv hook runs inside WITH-STREAM-TIMEOUT so that a
+           ;; condition it signals is the error call-end receives.
            (with-stream-timeout (client-stream)
-             (stream-close-and-recv-internal client-stream))
+             (multiple-value-bind (response status)
+                 (stream-close-and-recv-internal client-stream)
+               (values (client-stream-recv-hook client-stream response) status)))
          (if (client-stream-interceptor-state client-stream)
              (let ((call (stream-call client-stream)))
-               (setf (call-response call)
-                     (client-stream-recv-hook client-stream response))
+               (setf (call-response call) response)
                (setf (call-response call)
                      (client-stream-end-interceptors client-stream))
                (values (call-response call) status))
